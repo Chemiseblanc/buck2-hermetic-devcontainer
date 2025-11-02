@@ -1,0 +1,49 @@
+{
+	"name": "Buck2 Development Container",
+	"build": {
+		"dockerfile": "Dockerfile",
+		"context": "."
+	},
+	"workspaceFolder": "/workspace",
+	"workspaceMount": "source=${localWorkspaceFolder},target=/workspace,type=bind,consistency=cached",
+	
+	// VS Code extensions to install
+	"customizations": {
+		"vscode": {
+			"extensions": [
+                "s-azuretools.vscode-containers",
+				"ms-vscode.vscode-json",
+				"ms-python.python",
+				"github.copilot"
+			],
+			"settings": {
+				"terminal.integrated.defaultProfile.linux": "bash",
+				"editor.formatOnSave": true
+			}
+		}
+	},
+	
+	// Comment out to connect as root instead
+	"remoteUser": "dev",
+	
+	// Set environment variables
+	"containerEnv": {
+		"TZ": "UTC",
+        "LC_ALL": "en_US.UTF-8"
+	},
+	
+
+	"mounts": [
+		// Mount the Docker socket for Docker-in-Docker scenarios
+		"source=/var/run/docker.sock,target=/var/run/docker.sock,type=bind",
+
+		// Mount AI CLI tool configurations from host
+		"source=${localEnv:HOME}/.claude,target=/home/dev/.claude,type=bind,consistency=cached",
+		"source=${localEnv:HOME}/.codex,target=/home/dev/.codex,type=bind,consistency=cached",
+		"source=${localEnv:HOME}/.copilot,target=/home/dev/.copilot,type=bind,consistency=cached",
+		"source=${localEnv:HOME}/.gemini,target=/home/dev/.gemini,type=bind,consistency=cached",
+
+		// Mount bashrc from host
+		"source=${localEnv:HOME}/.bashrc,target=/home/dev/.bashrc,type=bind,consistency=cached"
+	]
+}

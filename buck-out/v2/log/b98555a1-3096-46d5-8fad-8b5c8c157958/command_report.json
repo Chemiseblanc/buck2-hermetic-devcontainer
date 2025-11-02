@@ -1,0 +1,8 @@
+{
+  "trace_id": "b98555a1-3096-46d5-8fad-8b5c8c157958",
+  "exit_code": 0,
+  "error_messages": [],
+  "finalizing_error_messages": [
+    "'invocation recorder' failed to finalize\n\nCaused by:\n    Scribe sink not enabled (internal error)"
+  ]
+}

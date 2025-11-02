@@ -1,0 +1,6 @@
+[cells]
+  root = .
+  prelude = hermit
+  hermit = hermit
+  toolchains = toolchains
+  none = none

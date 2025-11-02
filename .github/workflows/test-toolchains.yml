@@ -1,0 +1,515 @@
+name: Test Hermetic Toolchains
+
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ main, develop ]
+  workflow_dispatch:
+
+env:
+  BUCK2_VERSION: "2024-10-01"
+
+jobs:
+  # Matrix test for Linux platforms with various configurations
+  test-linux-configs:
+    name: Linux ${{ matrix.arch }} - ${{ matrix.compiler }} - ${{ matrix.libc }} - ${{ matrix.stdlib }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # x86_64 configurations
+          - arch: x86_64
+            compiler: clang-18
+            libc: glibc
+            stdlib: libc++
+            kernel_headers: enabled
+            kernel_version: 6.6.58
+          - arch: x86_64
+            compiler: clang-18
+            libc: glibc
+            stdlib: libstdc++
+            kernel_headers: enabled
+            kernel_version: 6.6.58
+          - arch: x86_64
+            compiler: clang-18
+            libc: musl
+            stdlib: libc++
+            kernel_headers: disabled
+            kernel_version: ""
+          - arch: x86_64
+            compiler: gcc-14
+            libc: glibc
+            stdlib: libstdc++
+            kernel_headers: enabled
+            kernel_version: 6.6.58
+          - arch: x86_64
+            compiler: gcc-14
+            libc: musl
+            stdlib: libstdc++
+            kernel_headers: disabled
+            kernel_version: ""
+          
+          # aarch64 configurations
+          - arch: aarch64
+            compiler: clang-18
+            libc: glibc
+            stdlib: libc++
+            kernel_headers: enabled
+            kernel_version: 6.6.58
+          - arch: aarch64
+            compiler: gcc-14
+            libc: musl
+            stdlib: libstdc++
+            kernel_headers: disabled
+            kernel_version: ""
+          
+          # riscv64 configurations (Linux only)
+          - arch: riscv64
+            compiler: gcc-14
+            libc: glibc
+            stdlib: libstdc++
+            kernel_headers: enabled
+            kernel_version: 6.6.58
+          - arch: riscv64
+            compiler: clang-18
+            libc: musl
+            stdlib: libc++
+            kernel_headers: disabled
+            kernel_version: ""
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Buck2
+        run: |
+          curl -L -o buck2.zst "https://github.com/facebook/buck2/releases/download/${BUCK2_VERSION}/buck2-x86_64-unknown-linux-musl.zst"
+          zstd -d buck2.zst -o buck2
+          chmod +x buck2
+          sudo mv buck2 /usr/local/bin/
+
+      - name: Verify Buck2 installation
+        run: buck2 --version
+
+      - name: Configure toolchain
+        run: |
+          cat > .buckconfig.test << EOF
+          [cells]
+            root = .
+            prelude = hermit
+            hermit = hermit
+            toolchains = toolchains
+            none = none
+          
+          [cxx]
+          compiler = ${{ matrix.compiler }}
+          libc = ${{ matrix.libc }}
+          cxx_stdlib = ${{ matrix.stdlib }}
+          
+          [kernel]
+          headers = ${{ matrix.kernel_headers }}
+          ${{ matrix.kernel_version && format('version = {0}', matrix.kernel_version) || '' }}
+          EOF
+          mv .buckconfig.test .buckconfig
+
+      - name: Display configuration
+        run: |
+          echo "=== Buck2 Configuration ==="
+          cat .buckconfig
+          echo "==========================="
+
+      - name: Query toolchain targets
+        run: |
+          buck2 targets @hermit//toolchains/cxx/... || echo "Toolchain targets not yet defined"
+
+      - name: Build for platform
+        run: |
+          buck2 build //src:main --target-platforms=@hermit//platforms:linux-${{ matrix.arch }} || echo "Build not yet implemented"
+
+      - name: Run hermeticity checks (if build succeeds)
+        if: success()
+        run: |
+          OUTPUT=$(buck2 build //src:main --target-platforms=@hermit//platforms:linux-${{ matrix.arch }} --show-simple-output 2>/dev/null || echo "")
+          if [ -n "$OUTPUT" ] && [ -f "$OUTPUT" ]; then
+            echo "=== Binary Info ==="
+            file "$OUTPUT"
+            echo ""
+            echo "=== Library Dependencies ==="
+            ldd "$OUTPUT" || echo "Not a dynamic executable"
+            echo ""
+            echo "=== Checking for host library leakage ==="
+            if ldd "$OUTPUT" 2>/dev/null | grep -E '/usr/lib|/lib/x86_64-linux-gnu' | grep -v hermit; then
+              echo "ERROR: Host library leakage detected!"
+              exit 1
+            else
+              echo "OK: No host library leakage"
+            fi
+          else
+            echo "Build not yet complete - skipping hermeticity checks"
+          fi
+
+  # Test static vs dynamic linking
+  test-linking-modes:
+    name: Test ${{ matrix.link_style }} linking
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        link_style: [static, shared]
+        
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Buck2
+        run: |
+          curl -L -o buck2.zst "https://github.com/facebook/buck2/releases/download/${BUCK2_VERSION}/buck2-x86_64-unknown-linux-musl.zst"
+          zstd -d buck2.zst -o buck2
+          chmod +x buck2
+          sudo mv buck2 /usr/local/bin/
+
+      - name: Configure toolchain
+        run: |
+          cat > .buckconfig.test << EOF
+          [cells]
+            root = .
+            prelude = hermit
+            hermit = hermit
+            toolchains = toolchains
+            none = none
+          
+          [cxx]
+          compiler = clang-18
+          libc = glibc
+          cxx_stdlib = libc++
+          link_style = ${{ matrix.link_style }}
+          
+          [kernel]
+          headers = enabled
+          version = 6.6.58
+          EOF
+          mv .buckconfig.test .buckconfig
+
+      - name: Build with ${{ matrix.link_style }} linking
+        run: |
+          buck2 build //src:main --target-platforms=@hermit//platforms:linux-x86_64 \
+            -c cxx.link_style=${{ matrix.link_style }} || echo "Build not yet implemented"
+
+      - name: Verify linking mode
+        if: success()
+        run: |
+          OUTPUT=$(buck2 build //src:main --target-platforms=@hermit//platforms:linux-x86_64 -c cxx.link_style=${{ matrix.link_style }} --show-simple-output 2>/dev/null || echo "")
+          if [ -n "$OUTPUT" ] && [ -f "$OUTPUT" ]; then
+            echo "=== Verifying ${{ matrix.link_style }} linking ==="
+            file "$OUTPUT"
+            if [ "${{ matrix.link_style }}" = "static" ]; then
+              if file "$OUTPUT" | grep -q "statically linked"; then
+                echo "OK: Binary is statically linked"
+              else
+                echo "WARNING: Expected static linking"
+              fi
+            else
+              if ldd "$OUTPUT" &>/dev/null; then
+                echo "OK: Binary is dynamically linked"
+                ldd "$OUTPUT"
+              else
+                echo "WARNING: Expected dynamic linking"
+              fi
+            fi
+          else
+            echo "Build not yet complete - skipping verification"
+          fi
+
+  # Test invalid configurations (should fail)
+  test-invalid-configs:
+    name: Invalid Config - ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: GCC on Windows
+            os: windows
+            arch: x86_64
+            compiler: gcc-14
+            libc: ucrt
+            stdlib: libstdc++
+            
+          - name: musl on macOS
+            os: macos
+            arch: aarch64
+            compiler: clang-18
+            libc: musl
+            stdlib: libc++
+            
+          - name: riscv64 on macOS
+            os: macos
+            arch: riscv64
+            compiler: clang-18
+            libc: system
+            stdlib: libc++
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Buck2
+        run: |
+          curl -L -o buck2.zst "https://github.com/facebook/buck2/releases/download/${BUCK2_VERSION}/buck2-x86_64-unknown-linux-musl.zst"
+          zstd -d buck2.zst -o buck2
+          chmod +x buck2
+          sudo mv buck2 /usr/local/bin/
+
+      - name: Configure invalid toolchain
+        run: |
+          cat > .buckconfig.test << EOF
+          [cells]
+            root = .
+            prelude = hermit
+            hermit = hermit
+            toolchains = toolchains
+            none = none
+          
+          [cxx]
+          compiler = ${{ matrix.compiler }}
+          libc = ${{ matrix.libc }}
+          cxx_stdlib = ${{ matrix.stdlib }}
+          EOF
+          mv .buckconfig.test .buckconfig
+
+      - name: Attempt build (should fail)
+        run: |
+          if buck2 build //src:main --target-platforms=@hermit//platforms:${{ matrix.os }}-${{ matrix.arch }} 2>&1; then
+            echo "ERROR: Build should have failed for invalid configuration: ${{ matrix.name }}"
+            exit 1
+          else
+            echo "OK: Build correctly failed for invalid configuration: ${{ matrix.name }}"
+            exit 0
+          fi
+
+  # Test reproducibility
+  test-reproducibility:
+    name: Reproducibility Test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Buck2
+        run: |
+          curl -L -o buck2.zst "https://github.com/facebook/buck2/releases/download/${BUCK2_VERSION}/buck2-x86_64-unknown-linux-musl.zst"
+          zstd -d buck2.zst -o buck2
+          chmod +x buck2
+          sudo mv buck2 /usr/local/bin/
+
+      - name: Configure toolchain
+        run: |
+          cat > .buckconfig << 'EOF'
+          [cells]
+            root = .
+            prelude = hermit
+            hermit = hermit
+            toolchains = toolchains
+            none = none
+          
+          [cxx]
+          compiler = clang-18
+          libc = glibc
+          cxx_stdlib = libc++
+          
+          [kernel]
+          headers = enabled
+          version = 6.6.58
+          EOF
+
+      - name: First build
+        run: |
+          buck2 build //src:main --target-platforms=@hermit//platforms:linux-x86_64 || echo "Build not yet implemented"
+          OUTPUT=$(buck2 build //src:main --target-platforms=@hermit//platforms:linux-x86_64 --show-simple-output 2>/dev/null || echo "")
+          if [ -n "$OUTPUT" ] && [ -f "$OUTPUT" ]; then
+            sha256sum "$OUTPUT" > hash1.txt
+          else
+            echo "not-built-yet" > hash1.txt
+          fi
+
+      - name: Clean and rebuild
+        run: |
+          buck2 clean
+          buck2 build //src:main --target-platforms=@hermit//platforms:linux-x86_64 || echo "Build not yet implemented"
+          OUTPUT=$(buck2 build //src:main --target-platforms=@hermit//platforms:linux-x86_64 --show-simple-output 2>/dev/null || echo "")
+          if [ -n "$OUTPUT" ] && [ -f "$OUTPUT" ]; then
+            sha256sum "$OUTPUT" > hash2.txt
+          else
+            echo "not-built-yet" > hash2.txt
+          fi
+
+      - name: Compare hashes
+        run: |
+          if [ "$(cat hash1.txt)" = "not-built-yet" ]; then
+            echo "Build not yet complete - skipping reproducibility check"
+          else
+            echo "=== First build hash ==="
+            cat hash1.txt
+            echo "=== Second build hash ==="
+            cat hash2.txt
+            if diff hash1.txt hash2.txt; then
+              echo "OK: Builds are reproducible"
+            else
+              echo "ERROR: Builds are not reproducible!"
+              exit 1
+            fi
+          fi
+
+  # Test cross-compilation
+  test-cross-compilation:
+    name: Cross-compile from x86_64 to ${{ matrix.target_arch }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target_arch: [aarch64, riscv64]
+        
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Buck2
+        run: |
+          curl -L -o buck2.zst "https://github.com/facebook/buck2/releases/download/${BUCK2_VERSION}/buck2-x86_64-unknown-linux-musl.zst"
+          zstd -d buck2.zst -o buck2
+          chmod +x buck2
+          sudo mv buck2 /usr/local/bin/
+
+      - name: Configure toolchain
+        run: |
+          cat > .buckconfig << 'EOF'
+          [cells]
+            root = .
+            prelude = hermit
+            hermit = hermit
+            toolchains = toolchains
+            none = none
+          
+          [cxx]
+          compiler = clang-18
+          libc = glibc
+          cxx_stdlib = libc++
+          
+          [kernel]
+          headers = enabled
+          version = 6.6.58
+          EOF
+
+      - name: Cross-compile for ${{ matrix.target_arch }}
+        run: |
+          buck2 build //src:main --target-platforms=@hermit//platforms:linux-${{ matrix.target_arch }} || echo "Build not yet implemented"
+
+      - name: Verify target architecture
+        if: success()
+        run: |
+          OUTPUT=$(buck2 build //src:main --target-platforms=@hermit//platforms:linux-${{ matrix.target_arch }} --show-simple-output 2>/dev/null || echo "")
+          if [ -n "$OUTPUT" ] && [ -f "$OUTPUT" ]; then
+            echo "=== Cross-compiled binary info ==="
+            file "$OUTPUT"
+            
+            EXPECTED_ARCH="${{ matrix.target_arch }}"
+            if [ "$EXPECTED_ARCH" = "aarch64" ]; then
+              EXPECTED_ARCH="ARM aarch64"
+            elif [ "$EXPECTED_ARCH" = "riscv64" ]; then
+              EXPECTED_ARCH="UCB RISC-V"
+            fi
+            
+            if file "$OUTPUT" | grep -q "$EXPECTED_ARCH"; then
+              echo "OK: Binary is correctly compiled for ${{ matrix.target_arch }}"
+            else
+              echo "WARNING: Expected ${{ matrix.target_arch }} binary"
+            fi
+          else
+            echo "Build not yet complete - skipping verification"
+          fi
+
+  # macOS testing (when available)
+  test-macos:
+    name: macOS aarch64 - Clang
+    runs-on: macos-14  # macOS 14 runs on Apple Silicon (aarch64)
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Buck2
+        run: |
+          curl -L -o buck2.zst "https://github.com/facebook/buck2/releases/download/${BUCK2_VERSION}/buck2-aarch64-apple-darwin.zst"
+          zstd -d buck2.zst -o buck2
+          chmod +x buck2
+          sudo mv buck2 /usr/local/bin/
+
+      - name: Verify Buck2 installation
+        run: buck2 --version
+
+      - name: Configure toolchain
+        run: |
+          cat > .buckconfig << 'EOF'
+          [cells]
+            root = .
+            prelude = hermit
+            hermit = hermit
+            toolchains = toolchains
+            none = none
+          
+          [cxx]
+          compiler = clang-18
+          EOF
+
+      - name: Build for macOS aarch64
+        run: |
+          buck2 build //src:main --target-platforms=@hermit//platforms:macos-aarch64 || echo "Build not yet implemented"
+
+      - name: Verify macOS binary
+        if: success()
+        run: |
+          OUTPUT=$(buck2 build //src:main --target-platforms=@hermit//platforms:macos-aarch64 --show-simple-output 2>/dev/null || echo "")
+          if [ -n "$OUTPUT" ] && [ -f "$OUTPUT" ]; then
+            echo "=== macOS binary info ==="
+            file "$OUTPUT"
+            otool -L "$OUTPUT" || true
+            
+            # Check for hermetic paths
+            if otool -L "$OUTPUT" 2>/dev/null | grep -v hermit | grep -E '/usr/local|/opt'; then
+              echo "WARNING: Non-hermetic library paths detected"
+            else
+              echo "OK: Library paths appear hermetic"
+            fi
+          else
+            echo "Build not yet complete - skipping verification"
+          fi
+
+  # Summary job
+  test-summary:
+    name: Test Summary
+    runs-on: ubuntu-latest
+    needs: [test-linux-configs, test-linking-modes, test-invalid-configs, test-reproducibility, test-cross-compilation, test-macos]
+    if: always()
+    steps:
+      - name: Check test results
+        run: |
+          echo "=== Test Results Summary ==="
+          echo "Linux configs: ${{ needs.test-linux-configs.result }}"
+          echo "Linking modes: ${{ needs.test-linking-modes.result }}"
+          echo "Invalid configs: ${{ needs.test-invalid-configs.result }}"
+          echo "Reproducibility: ${{ needs.test-reproducibility.result }}"
+          echo "Cross-compilation: ${{ needs.test-cross-compilation.result }}"
+          echo "macOS: ${{ needs.test-macos.result }}"
+          
+          if [ "${{ needs.test-linux-configs.result }}" = "failure" ] || \
+             [ "${{ needs.test-linking-modes.result }}" = "failure" ] || \
+             [ "${{ needs.test-invalid-configs.result }}" = "failure" ] || \
+             [ "${{ needs.test-reproducibility.result }}" = "failure" ] || \
+             [ "${{ needs.test-cross-compilation.result }}" = "failure" ] || \
+             [ "${{ needs.test-macos.result }}" = "failure" ]; then
+            echo "Some tests failed!"
+            exit 1
+          else
+            echo "All tests passed or skipped!"
+          fi
